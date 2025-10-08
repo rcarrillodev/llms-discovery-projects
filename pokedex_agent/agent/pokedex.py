@@ -1,7 +1,8 @@
 from langchain_core.tools import tool
+from langchain_core.prompts import PromptTemplate
+from langchain.agents import create_tool_calling_agent, AgentExecutor
 from langgraph.prebuilt import create_react_agent
-
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_ollama import ChatOllama
 from elevenlabs.client import ElevenLabs
 from dotenv import load_dotenv
 import requests
@@ -17,16 +18,19 @@ FLAVORS_URL = "https://pokeapi.co/api/v2/pokemon-species"
 
 logging.basicConfig(level=logging.DEBUG)
 
-llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=GOOGLE_API_KEY)
+llm = ChatOllama(model="llama3.2:3b", temperature=0)
 tts_client = ElevenLabs(api_key=os.getenv("ELEVEN_LABS_API_KEY"))
 
 @tool 
 def get_pokemon_data (pokemon:str, language:str) -> str:
     """
-    Gets the information of the pokemon from the parameter in json format, including name, description, id, attacks
+    Gets the pokedex entry of the pokemon from the parameter in json format, including name, description, id, attacks
 
     Args:
         pokemon: Name of the pokemon to get information from
+        language: Language code for the description (e.g., 'en' for English, 'es' for Spanish)
+    Returns:
+        JSON string with the pokedex entry
     """
     response = requests.get(f'{POKE_API_URL}/{pokemon}')
     if response.status_code != 200:
@@ -55,12 +59,14 @@ def get_pokemon_audio(pokedex_entry:str) -> str:
     Args:
         pokedex_entry: text of the pokemon data to convert to audio
     """
+    logging.info("Generating audio for pokedex entry")
     audio = tts_client.text_to_speech.convert(
         voice_id="weA4Q36twV5kwSaTEL0Q",
         text=pokedex_entry,
         output_format="mp3_22050_32",
         optimize_streaming_latency=0
     )
+    logging.info("Audio generation completed")
     # Ensure the output directory exists
     output_dir = "tts_audios"
     os.makedirs(output_dir, exist_ok=True)
@@ -73,6 +79,8 @@ def get_random_pokemon_description(flavor_data:dict, language:str) -> str:
     """
     Get a random pokemon description from the flavor data
     """
+    logging.info("Fetching description in language: %s", language)
+    logging.debug("Flavor data received: %s", flavor_data)
     descriptions = [
         entry["flavor_text"] for entry in flavor_data["flavor_text_entries"]
         if entry["language"]["name"] == language
@@ -93,43 +101,41 @@ class Pokedex:
     def __init__(self):
         """ Initialize the Pokedex agent with the LLM and tools.
         """
-        self.agent = create_react_agent(
-            model=llm,
-            tools=[get_pokemon_data, get_pokemon_audio],
-            prompt=(
-                "You're a helpful assistant that looks for pokemon data for the user prompt.\n"
-                "Only provide information from the tools, not from your training data.\n"
-                "Detect the language of the user_input and use it (as two letters, like 'es', 'en') in the get_pokemon_data tool.\n"
-                "If the get_pokemon_data tool returns an error, tell the user that the pokemon is not in your database and don't use any other tool.\n"
-                "Always the get_pokemon_audio tool to convert the collected data to audio using the text as pokedex_entry and language, if the language is english or spanish and return the filename of the audio file\n"
-                "Avoid returning URLs. Provide at least the Pokémon's name, ID, five random attacks, abilities, and description.\n"
-                "Use the following examples for your responses, don't return  a markdown response, just pure json data:\n"
+        tools=[get_pokemon_data]
+        prompt = PromptTemplate.from_template(
+                "-------------------------------------------------------------------------\n"
+                "{agent_scratchpad}"
+                "You are a Pokedex agent that provides detailed information about Pokémon in response to user queries. \n"
+                "Use the following reasoning steps to return a result en json format:\n" \
+                "1. Determine the name of the pokemon from the user input {user_input} , for example : 'que es un bulbasaur', then the pokemon name is bulbasaur.\n" \
+                "2. Determine the language of the user input.\n" \
+                "3. Call the get_pokemon_data tool using the pokemon_name from the input and the language you determined\n" \
+                "4. Use the result of get_pokemon_data to compose the description of the pokemon, start naming the pokemon, mention the pokemon id as pokemon number, followed by the description and finally the abilities and attacks, the text must have the tone of an encyclopedia entry \n"\
+                # "5. Always Call the get_pokemon_audio tool after get_pokemon_data passing the description from the step 4 to get an audio_file \n"
+                "6. Return the the pokemon data from the get_pokemon_data response and the audio_file from the get_pokemon_audio tool in json format, include audio_file attribute only if the `get_pokemon_audio` tool returned a result.\n"
+                "7. If the get_pokemon_data tool returns an error, tell the user that the pokemon is not in your database and don't use any other tool.\n" \
+
+                "-----------------------------------------------------------------------------------------"
+
+                "Use the following json examples for your responses, don't return  a markdown response, just pure json data:\n"
                 "Example 1:\n"
                 "user_input: que es un celebi?\n"
                 """
-                {
+                {{
                     "pokedex_entry": "Celebi es el pokemon numero 251  Puede viajar en el tiempo, pero se dice que solo aparece en tiempos de paz. Algunos de sus ataques son: swords-dance, cut, double-edge, hyper-beam, leech-seed. Sus habilidades son: natural-cure",
                     "audio_file": "tts_audios/pokemon_audio_547223.mp3"
-                }\n
-                """
-                "Example 2:\n"
-                "user_input: what is a Chikorita?\n"
-                """
-                {
-                    "pokedex_entry": "Chikorita is the pokemon number 152. It has a leaf on its head that can sense the temperature and humidity of the surroundings. Some of its attacks are: razor-leaf, solar-beam, synthesis, reflect, poison-powder. Its abilities are: overgrow",
-                    "audio_file": "tts_audios/pokemon_audio_123456.mp3"
-                }\n
+                }}
                 """
             )
-        )
+        agent = create_tool_calling_agent(llm, tools, prompt)
+        self.agent_executor = AgentExecutor(agent=agent, tools=tools, verbose=True)
 
     def invoke_agent(self, user_input: str):
         """
         Invoke the agent with the user input.
         """
         logging.info("Invoking agent with user input: %s", user_input)
-        res = self.agent.invoke({"messages": [{"role": "user", "content": user_input}]})
+        res = self.agent_executor.invoke({"user_input": user_input})
         logging.debug("Response: %s", res)
-        logging.info(res["messages"][-1].content)
         return res
     
